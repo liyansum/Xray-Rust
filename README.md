@@ -6,16 +6,31 @@
 
 ## 下载和更新
 
-[最新稳定版](https://github.com/liyansum/Xray-Rust/releases/latest) 提供以下四个文件。源码 ZIP 和 tar.gz 由 GitHub 根据发布标签生成。
+[最新稳定版](https://github.com/liyansum/Xray-Rust/releases/latest) 提供两种 Linux x86-64-v3 构建，任选一种安装为 `XrayR`。两者共用三份分流文件。源码 ZIP 和 tar.gz 由 GitHub 根据发布标签生成。
 
 | 附件 | 用途 |
 | --- | --- |
-| `XrayR-linux-amd64-v3` | Linux x86-64-v3 静态可执行文件，直接安装为 `XrayR`，无需解压 |
+| `XrayR-linux-amd64-v3-glibc` | glibc 动态链接。v1.0.0 需要 glibc 2.34 及以上和 `libgcc_s.so.1`，已在 Debian 12 测试 |
+| `XrayR-linux-amd64-v3` | musl 静态链接，保留原附件名，无需安装 musl |
 | `geoip.dat` | 国内 IP 分流数据 |
 | `geosite.dat` | 域名分类数据 |
 | `route.json` | 分流规则，依赖现有出站配置中的 `block` 和 `cloudflare-warp` 标记 |
 
-从原版迁移时，更新脚本将仓库名改为 `liyansum/Xray-Rust`，保留 `binary_asset=XrayR-linux-amd64-v3`。脚本可使用 GitHub Releases API 返回的各附件 `digest` 校验 SHA-256。更新前备份本地修改过的规则文件。发布附件不包含面板密钥、出站密码或证书。
+从原版迁移时，在 `update.sh` 的 `update_xrayr()` 函数中找到 `local repo=...` 这一行。根据需要用下面的一行替换它。
+
+**glibc**
+
+```bash
+local repo=liyansum/Xray-Rust binary_asset=XrayR-linux-amd64-v3-glibc
+```
+
+**musl**
+
+```bash
+local repo=liyansum/Xray-Rust binary_asset=XrayR-linux-amd64-v3
+```
+
+保留 API 地址末尾的 `/releases/latest` 可跟随最新稳定版。要固定程序和分流文件的版本，将其改成 `/releases/tags/v1.0.0`。更新脚本按 GitHub Releases API 的 `digest` 校验 SHA-256，同一版本号下也可以切换构建。更新前备份本地修改过的规则文件。文件有变化时脚本会重启服务。发布附件不包含面板密钥、出站密码或证书。
 
 v1.0.0 的三份分流文件沿用 [Go 版 v1.0.0](https://github.com/liyansum/Xray/releases/tag/v1.0.0) 的同名附件。`geoip.dat` 来源为 [XTLS 中国大陆分类](https://github.com/XTLS/Xray-rules-dat/blob/81699d2031ed1d694bb9c68df5be0d3d63cebb30/geoip/dat/cn.dat)，IP 地理位置数据由 [IPinfo Lite](https://ipinfo.io/lite) 提供，采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 许可。源码采用 MPL-2.0。
 
@@ -36,6 +51,14 @@ rustup target add x86_64-unknown-linux-musl
 ./build.sh --amd64-v3
 (cd dist && sha256sum -c XrayR-linux-amd64-v3.sha256)
 dist/XrayR-linux-amd64-v3 version
+```
+
+在 Debian 12 上构建与 v1.0.0 发布版相同目标的 glibc 版本时，执行以下命令。使用更新的系统构建时，生成的程序可能要求更高版本的 glibc。
+
+```sh
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --locked --target x86_64-unknown-linux-gnu
+install -Dm755 target/x86_64-unknown-linux-gnu/release/XrayR dist/XrayR-linux-amd64-v3-glibc
+dist/XrayR-linux-amd64-v3-glibc version
 ```
 
 保留已有配置路径的部署可以直接检查配置。检查成功后，再以同样的配置启动服务。运行时会连接面板、获取节点端口和用户，并上报流量及在线设备。不要让新旧服务争用同一端口。
