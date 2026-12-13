@@ -1,0 +1,47 @@
+Log:
+  Level: warning
+  AccessPath:
+  ErrorPath:
+DnsConfigPath:
+RouteConfigPath:
+InboundConfigPath:
+OutboundConfigPath:
+ConnectionConfig:
+  Handshake: 5
+  ConnIdle: 300
+  UplinkOnly: 0
+  DownlinkOnly: 0
+  BufferSize: 64
+Nodes:
+  - PanelType: NewV2board
+    ApiConfig:
+      ApiHost: "https://panel.example.org"
+      ApiKey: "REPLACE_ME"
+      NodeID: 1
+      NodeType: Trojan
+      Timeout: 30
+      DeviceLimit: 0
+      RuleListPath:
+    ControllerConfig:
+      ListenIP: 0.0.0.0
+      SendIP: 0.0.0.0
+      UpdatePeriodic: 60
+      EnableDNS: true
+      DNSType: UseIP
+      DisableUploadTraffic: false
+      DisableGetRule: false
+      DisableSniffing: false
+      EnableProxyProtocol: false
+      EnableFallback: true
+      FallBackConfigs:
+        - SNI: server.example.org
+          Alpn:
+          Path:
+          Dest: 8080
+          ProxyProtocolVer: 0
+      CertConfig:
+        CertMode: file
+        CertFile: /etc/XrayR/cert/fullchain.pem
+        KeyFile: /etc/XrayR/cert/key.pem
+        RejectUnknownSni: true
+        DisableSessionResumption: false

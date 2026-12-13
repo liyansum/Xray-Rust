@@ -1,0 +1,104 @@
+# XrayR Rust
+
+这是 [liyansum/Xray](https://github.com/liyansum/Xray/tree/eb7575ecfa3dcf7877c5450894abdd3c59a4e7c1) 定制服务端的 Rust 移植。目标为 Linux 上的 NewV2board / V2board Trojan 节点。一个 TCP+TLS 监听端口同时接收 Trojan、VLESS 和 AnyTLS，使用面板的同一份 UUID。服务端没有 Go 进程或 Go 动态库依赖。底层密码运算使用 AWS-LC 的原生代码。
+
+[兼容范围和迁移差异](COMPATIBILITY.md) · [性能与复测方法](PERFORMANCE.md) · [无密钥配置示例](examples/config.yml) · [许可证](LICENSE)
+
+## 下载和更新
+
+[最新稳定版](https://github.com/liyansum/Xray-Rust/releases/latest) 提供以下四个文件。源码 ZIP 和 tar.gz 由 GitHub 根据发布标签生成。
+
+| 附件 | 用途 |
+| --- | --- |
+| `XrayR-linux-amd64-v3` | Linux x86-64-v3 静态可执行文件，直接安装为 `XrayR`，无需解压 |
+| `geoip.dat` | 国内 IP 分流数据 |
+| `geosite.dat` | 域名分类数据 |
+| `route.json` | 分流规则，依赖现有出站配置中的 `block` 和 `cloudflare-warp` 标记 |
+
+从原版迁移时，更新脚本将仓库名改为 `liyansum/Xray-Rust`，保留 `binary_asset=XrayR-linux-amd64-v3`。脚本可使用 GitHub Releases API 返回的各附件 `digest` 校验 SHA-256。更新前备份本地修改过的规则文件。发布附件不包含面板密钥、出站密码或证书。
+
+v1.0.0 的三份分流文件沿用 [Go 版 v1.0.0](https://github.com/liyansum/Xray/releases/tag/v1.0.0) 的同名附件。`geoip.dat` 来源为 [XTLS 中国大陆分类](https://github.com/XTLS/Xray-rules-dat/blob/81699d2031ed1d694bb9c68df5be0d3d63cebb30/geoip/dat/cn.dat)，IP 地理位置数据由 [IPinfo Lite](https://ipinfo.io/lite) 提供，采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 许可。源码采用 MPL-2.0。
+
+## 构建与启动
+
+当前验证环境为 Linux x86-64、Rust 1.100.1，构建需要 C 编译器、CMake、make 和 Cargo。默认构建目标使用系统 libc。执行以下命令会生成 `dist/XrayR` 和 SHA-256 校验文件。
+
+```sh
+./build.sh
+(cd dist && sha256sum -c XrayR.sha256)
+dist/XrayR version
+```
+
+构建与 GitHub Release 相同的静态版本需要 x86-64-v3 CPU 和 `musl-gcc`，Debian 可安装 `musl-tools`。相比通用 x86-64 构建，v3 允许编译器使用 AVX2、BMI2 和 FMA 等指令。旧款处理器可用上面的默认构建方式。静态版运行时仍需系统提供可信 CA 证书，供 HTTPS 面板连接使用。
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+./build.sh --amd64-v3
+(cd dist && sha256sum -c XrayR-linux-amd64-v3.sha256)
+dist/XrayR-linux-amd64-v3 version
+```
+
+保留已有配置路径的部署可以直接检查配置。检查成功后，再以同样的配置启动服务。运行时会连接面板、获取节点端口和用户，并上报流量及在线设备。不要让新旧服务争用同一端口。
+
+```sh
+dist/XrayR -c /etc/XrayR/config.yml --check
+dist/XrayR -c /etc/XrayR/config.yml
+```
+
+离线检查时，可将已有部署配置复制到本地 `XrayR/`。以下命令把 YAML 中 `/etc/XrayR/` 下的 JSON 和规则引用映射到本地副本，并使用同目录的地理数据。检查过程不会连接面板、发起 DNS 请求或监听端口。
+
+```sh
+dist/XrayR -c XrayR/config.yml --asset-dir XrayR --check --skip-cert
+```
+
+- `--skip-cert` 只对离线检查生效。运行时 `CertMode: file` 必须有可读、匹配的证书链和私钥。
+- `--asset-dir` 也可用于运行。它只重映射规则、DNS、出站等资源，证书和日志的绝对路径仍以配置为准。相对资源路径以 YAML 所在目录为基准。
+- `--check` 检查配置结构、规则、依赖的数据类别、出站标记和本地证书。端口冲突、面板返回值、DNS 可用性、回落和出站服务的连通性需要在运行时验证。
+- 初始部署建议使用 `Log.Level: warning` 并指定可写日志路径。设置 `none` 会关闭运行日志。访问日志包含来源和目标，需按需开启。不要把面板令牌、出站密码、证书或生产配置提交到仓库。
+
+## 更新与关闭
+
+- 按 `UpdatePeriodic` 定期同步节点、用户和计量。面板 ETag 在成功应用后提交。配置失败时保留原监听，用户同步独立运行。
+- 每 3 秒检查证书及密钥文件，更新失败保留旧版本。每 2 秒检查主 YAML 的修改时间和长度。手动重载用 `SIGHUP`，只改 JSON 或 dat 文件时需要此信号。新配置会先解析、检查面板并准备监听，再切换。成功全量重载会关闭旧连接，日志输出路径或级别变更要重启。
+- `SIGTERM` 或 `SIGINT` 关闭服务，并给最后一次流量上报最多 5 秒。尚未成功上报的增量只保存在内存中。
+
+## 测试
+
+Rust 核心测试无需外部服务。可选的分流测试需要在 `XrayR/` 下自行准备配置副本和 v1.0.0 分流文件，测试只做离线匹配。
+
+```sh
+cargo test --locked
+[ ! -f XrayR/config.yml ] || cargo test --locked -- --include-ignored
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+独立协议测试使用 Python 3.11+ 和 OpenSSL 命令，自动生成临时证书，UniProxy、TCP/UDP 回显、DNS 和 Shadowsocks 都运行在回环地址。AES-128-GCM 验证需要 Python 的 cryptography 包，也可传入 `--skip-ss` 单独跳过。sing-box 只用于实测客户端互通。
+
+```sh
+python3 -m pip install --target .reference/python cryptography
+PYTHONPATH=.reference/python python3 tests/loopback.py dist/XrayR
+python3 tests/lifecycle.py dist/XrayR
+python3 tests/sing_client.py dist/XrayR --client /path/to/sing-box
+```
+
+客户端互通测试使用 sing-box 1.12.0。若需要重建测试客户端，可用如下命令，服务端构建无需执行。
+
+```sh
+mkdir -p target/tools
+GOBIN="$PWD/target/tools" go install github.com/sagernet/sing-box/cmd/sing-box@v1.12.0
+python3 tests/sing_client.py dist/XrayR
+```
+
+## 代码位置
+
+| 文件 | 职责 |
+| --- | --- |
+| `config.rs`、`main.rs`、`runtime.rs` | 配置、日志、监听和重载 |
+| `panel.rs`、`users.rs` | UniProxy、凭据、设备和流量 |
+| `tls.rs`、`inbound.rs`、`fallback.rs` | TLS、同端口分派和回落 |
+| `address.rs`、`vision.rs`、`mux.rs` | 地址格式、Vision、Mux、AnyTLS |
+| `relay.rs`、`udp.rs` | TCP、Linux splice、数据报与 XUDP 关联 |
+| `route.rs`、`matcher.rs`、`dns.rs`、`sniff.rs` | 出站、路由、地理数据、DNS 和协议识别 |
+
+所有服务端模块在 `src/`。测试用的 Go 参考程序和 sing-box 客户端无需随服务端部署。

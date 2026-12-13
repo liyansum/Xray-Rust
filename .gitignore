@@ -1,0 +1,9 @@
+/XrayR/
+/.reference/
+/target/
+*.log
+*.pem
+*.key
+/dist/
+__pycache__/
+.venv/
