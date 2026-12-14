@@ -10,7 +10,10 @@ use std::{
     fs::File,
     io::{self, BufReader},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     task::{Context, Poll, ready},
 };
 use tokio::{
@@ -71,6 +74,8 @@ pub fn load(cert: &Cert) -> Result<Option<TlsAcceptor>> {
 pub struct RecordIo {
     pub socket: TcpStream,
     pub limited: bool,
+    pub vision_end: Option<Arc<AtomicBool>>,
+    pub write_activity: Option<Arc<crate::relay::Activity>>,
     header: [u8; 5],
     pos: usize,
     remaining: usize,
@@ -80,6 +85,8 @@ impl RecordIo {
         Self {
             socket,
             limited: true,
+            vision_end: None,
+            write_activity: None,
             header: [0; 5],
             pos: 0,
             remaining: 0,
@@ -93,6 +100,19 @@ impl AsyncRead for RecordIo {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // An uplink End keeps this direction in TLS permanently. Finish any
+        // partial record before allowing rustls to read across boundaries.
+        if this.limited
+            && this.pos == 0
+            && this.remaining == 0
+            && this
+                .vision_end
+                .as_ref()
+                .is_some_and(|end| end.load(Relaxed))
+        {
+            this.limited = false;
+            this.vision_end = None;
+        }
         if !this.limited {
             return Pin::new(&mut this.socket).poll_read(cx, out);
         }
@@ -125,7 +145,13 @@ impl AsyncWrite for RecordIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.socket).poll_write(cx, buf)
+        let n = ready!(Pin::new(&mut self.socket).poll_write(cx, buf))?;
+        if n > 0
+            && let Some(activity) = &self.write_activity
+        {
+            activity.mark();
+        }
+        Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.socket).poll_flush(cx)
@@ -141,7 +167,13 @@ impl AsyncWrite for RecordIo {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.socket).poll_write_vectored(cx, bufs)
+        let n = ready!(Pin::new(&mut self.socket).poll_write_vectored(cx, bufs))?;
+        if n > 0
+            && let Some(activity) = &self.write_activity
+        {
+            activity.mark();
+        }
+        Poll::Ready(Ok(n))
     }
 }
 
@@ -165,6 +197,34 @@ impl AsyncRead for OneRecord<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn vision_end_waits_for_an_outer_record_boundary() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for split in [2, 5, 7] {
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut io = RecordIo::new(listener.accept().await.unwrap().0);
+            let end = Arc::new(AtomicBool::new(false));
+            io.vision_end = Some(end.clone());
+            let record = [23, 3, 3, 0, 4, 1, 2, 3, 4];
+            peer.write_all(&record).await.unwrap();
+            peer.write_all(&record).await.unwrap();
+            let mut data = [0; 9];
+            io.read_exact(&mut data[..split]).await.unwrap();
+            end.store(true, Relaxed);
+            io.read_exact(&mut data[split..]).await.unwrap();
+            assert_eq!(data, record);
+            assert!(io.limited);
+            io.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, record);
+            assert!(!io.limited && io.vision_end.is_none());
+        }
+    }
+
     #[test]
     fn hybrid_kx_available() {
         let provider = rustls::crypto::aws_lc_rs::default_provider();

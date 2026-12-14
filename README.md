@@ -4,13 +4,19 @@
 
 [兼容范围和迁移差异](COMPATIBILITY.md) · [性能与复测方法](PERFORMANCE.md) · [无密钥配置示例](examples/config.yml) · [许可证](LICENSE)
 
+## v1.1.0 升级说明
+
+沿用现有配置和附件名。Vision TCP 收到完整上行 End 后恢复普通 TLS 读取，保留外层加密。XUDP 小回帧缓冲按线程复用。直连 TCP 首先尝试一个地址，每隔 250 毫秒可增加一次尝试，最多同时连接三个地址。默认双栈顺序为 IPv4、IPv4、IPv6，重复到候选耗尽。
+
+升级前请核对 [直连地址选择和单向超时](COMPATIBILITY.md#直连地址选择和单向超时)。`UplinkOnly` 和 `DownlinkOnly` 的正值按空闲时间计，显式零值继续立即结束另一方向。
+
 ## 下载和更新
 
 [最新稳定版](https://github.com/liyansum/Xray-Rust/releases/latest) 提供两种 Linux x86-64-v3 构建，任选一种安装为 `XrayR`。两者共用三份分流文件。源码 ZIP 和 tar.gz 由 GitHub 根据发布标签生成。
 
 | 附件 | 用途 |
 | --- | --- |
-| `XrayR-linux-amd64-v3-glibc` | glibc 动态链接。v1.0.0 需要 glibc 2.34 及以上和 `libgcc_s.so.1`，已在 Debian 12 测试 |
+| `XrayR-linux-amd64-v3-glibc` | glibc 动态链接。v1.1.0 需要 glibc 2.34 及以上和 `libgcc_s.so.1`，已在 Debian 12 测试 |
 | `XrayR-linux-amd64-v3` | musl 静态链接，保留原附件名，无需安装 musl |
 | `geoip.dat` | 国内 IP 分流数据 |
 | `geosite.dat` | 域名分类数据 |
@@ -30,9 +36,9 @@ local repo=liyansum/Xray-Rust binary_asset=XrayR-linux-amd64-v3-glibc
 local repo=liyansum/Xray-Rust binary_asset=XrayR-linux-amd64-v3
 ```
 
-保留 API 地址末尾的 `/releases/latest` 可跟随最新稳定版。要固定程序和分流文件的版本，将其改成 `/releases/tags/v1.0.0`。更新脚本按 GitHub Releases API 的 `digest` 校验 SHA-256，同一版本号下也可以切换构建。更新前备份本地修改过的规则文件。文件有变化时脚本会重启服务。发布附件不包含面板密钥、出站密码或证书。
+保留 API 地址末尾的 `/releases/latest` 可跟随最新稳定版。要固定程序和分流文件的版本，将其改成 `/releases/tags/v1.1.0`。更新脚本按 GitHub Releases API 的 `digest` 校验 SHA-256，同一版本号下也可以切换构建。更新前备份本地修改过的规则文件。文件有变化时脚本会重启服务。发布附件不包含面板密钥、出站密码或证书。
 
-v1.0.0 的三份分流文件沿用 [Go 版 v1.0.0](https://github.com/liyansum/Xray/releases/tag/v1.0.0) 的同名附件。`geoip.dat` 来源为 [XTLS 中国大陆分类](https://github.com/XTLS/Xray-rules-dat/blob/81699d2031ed1d694bb9c68df5be0d3d63cebb30/geoip/dat/cn.dat)，IP 地理位置数据由 [IPinfo Lite](https://ipinfo.io/lite) 提供，采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 许可。源码采用 MPL-2.0。
+v1.1.0 的三份分流文件与 Rust v1.0.0 一致，沿用 [Go 版 v1.0.0](https://github.com/liyansum/Xray/releases/tag/v1.0.0) 的同名附件。`geoip.dat` 来源为 [XTLS 中国大陆分类](https://github.com/XTLS/Xray-rules-dat/blob/81699d2031ed1d694bb9c68df5be0d3d63cebb30/geoip/dat/cn.dat)，IP 地理位置数据由 [IPinfo Lite](https://ipinfo.io/lite) 提供，采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 许可。源码采用 MPL-2.0。
 
 ## 构建与启动
 
@@ -53,7 +59,7 @@ rustup target add x86_64-unknown-linux-musl
 dist/XrayR-linux-amd64-v3 version
 ```
 
-在 Debian 12 上构建与 v1.0.0 发布版相同目标的 glibc 版本时，执行以下命令。使用更新的系统构建时，生成的程序可能要求更高版本的 glibc。
+在 Debian 12 上构建与 v1.1.0 发布版相同目标的 glibc 版本时，执行以下命令。使用更新的系统构建时，生成的程序可能要求更高版本的 glibc。
 
 ```sh
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --locked --target x86_64-unknown-linux-gnu
@@ -82,12 +88,13 @@ dist/XrayR -c XrayR/config.yml --asset-dir XrayR --check --skip-cert
 ## 更新与关闭
 
 - 按 `UpdatePeriodic` 定期同步节点、用户和计量。面板 ETag 在成功应用后提交。配置失败时保留原监听，用户同步独立运行。
-- 每 3 秒检查证书及密钥文件，更新失败保留旧版本。每 2 秒检查主 YAML 的修改时间和长度。手动重载用 `SIGHUP`，只改 JSON 或 dat 文件时需要此信号。新配置会先解析、检查面板并准备监听，再切换。成功全量重载会关闭旧连接，日志输出路径或级别变更要重启。
-- `SIGTERM` 或 `SIGINT` 关闭服务，并给最后一次流量上报最多 5 秒。尚未成功上报的增量只保存在内存中。
+- 每 3 秒检查证书及密钥文件，更新失败保留旧版本。每 2 秒检查主 YAML 的修改时间和长度。同一份改动反复失败时，重试等待时间从 2 秒逐次翻倍，最长 30 秒，到期后在下一次检查时重试。新的文件变更和手动重载不受上次退避限制。手动重载用 `SIGHUP`，只改 JSON 或 dat 文件时需要此信号。新配置会先解析、检查面板并准备监听，再切换。成功全量重载会关闭旧连接，日志输出路径或级别变更要重启。
+- 全量重载时，旧节点尝试最后一次上报。面板地址和 NodeID 唯一匹配时，新节点接收仍未确认的流量和待报 IP，在下一轮或退出时补报。关闭流量上报时不转交流量。设备计数由新节点重新向面板获取。
+- 收到 `SIGTERM`、`SIGINT` 或发现节点异常结束时，仍运行的节点各有最多 5 秒用于最后上报。未确认的增量只保存在内存中，无法跨进程重启保留。
 
 ## 测试
 
-Rust 核心测试无需外部服务。可选的分流测试需要在 `XrayR/` 下自行准备配置副本和 v1.0.0 分流文件，测试只做离线匹配。
+Rust 核心测试无需外部服务。可选的分流测试需要在 `XrayR/` 下自行准备配置副本和发布版分流文件，测试只做离线匹配。
 
 ```sh
 cargo test --locked
@@ -96,12 +103,13 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-独立协议测试使用 Python 3.11+ 和 OpenSSL 命令，自动生成临时证书，UniProxy、TCP/UDP 回显、DNS 和 Shadowsocks 都运行在回环地址。AES-128-GCM 验证需要 Python 的 cryptography 包，也可传入 `--skip-ss` 单独跳过。sing-box 只用于实测客户端互通。
+独立协议测试使用 Python 3.11+ 和 OpenSSL 命令，自动生成临时证书，UniProxy、TCP/UDP 回显、DNS 和 Shadowsocks 都运行在回环地址。AES-128-GCM 验证需要 Python 的 cryptography 包，也可传入 `--skip-ss` 单独跳过。sing-box 只用于实测客户端互通。多地址回归用例还需要本机的 IPv6 回环地址 `::1`。`--long` 另测暂停读取超过 5 秒的下载和持续 62 秒的 UDP 回包。
 
 ```sh
 python3 -m pip install --target .reference/python cryptography
 PYTHONPATH=.reference/python python3 tests/loopback.py dist/XrayR
 python3 tests/lifecycle.py dist/XrayR
+python3 tests/regressions.py dist/XrayR --long
 python3 tests/sing_client.py dist/XrayR --client /path/to/sing-box
 ```
 

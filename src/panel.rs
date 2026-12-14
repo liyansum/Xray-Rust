@@ -20,6 +20,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::oneshot;
 
 #[derive(Deserialize)]
 struct Settings {
@@ -38,6 +39,18 @@ struct Alive {
     alive: Counts,
 }
 type Tag = Option<HeaderValue>;
+// Only the old node's unacknowledged work crosses a committed reload.
+// Never share live device counters with a replacement still being prepared.
+#[derive(Default)]
+pub struct Unreported {
+    traffic: HashMap<u64, [u64; 2]>,
+    alive: HashMap<u64, Vec<IpAddr>>,
+}
+impl Unreported {
+    pub fn is_empty(&self) -> bool {
+        self.traffic.is_empty() && self.alive.is_empty()
+    }
+}
 // Restores a drained snapshot on HTTP errors and on cancellation during reload.
 struct Report<'a> {
     meters: &'a HashMap<u64, Arc<Meter>>,
@@ -244,7 +257,34 @@ impl Panel {
             }
         }
     }
-    pub async fn report(&mut self) {
+    pub fn into_unreported(self) -> Unreported {
+        let mut remaining = Unreported {
+            alive: self.pending,
+            ..Default::default()
+        };
+        if !self.node.controller_config.disable_upload_traffic {
+            for (id, meter) in self.meters {
+                let bytes = meter.take_bytes();
+                if bytes != [0, 0] {
+                    remaining.traffic.insert(id, bytes);
+                }
+            }
+        }
+        remaining
+    }
+    pub async fn report(&mut self, prior: &mut oneshot::Receiver<Unreported>) {
+        // A fresh listener can accept connections while the retiring one reports.
+        // The supervisor joins the old task before permitting another reload/stop.
+        if let Ok(old) = prior.try_recv() {
+            if !self.node.controller_config.disable_upload_traffic {
+                for (id, bytes) in old.traffic {
+                    self.meters.entry(id).or_default().restore(bytes);
+                }
+            }
+            for (id, ips) in old.alive {
+                self.pending.entry(id).or_default().extend(ips);
+            }
+        }
         let c = &self.node.controller_config;
         let mut traffic = HashMap::new();
         for (&id, meter) in &self.meters {
@@ -254,10 +294,7 @@ impl Panel {
                 traffic.insert(id, bytes);
             }
             if !ips.is_empty() && total >= c.device_online_min_traffic.saturating_mul(1000) {
-                let pending = self.pending.entry(id).or_default();
-                pending.extend(ips);
-                pending.sort_unstable();
-                pending.dedup();
+                self.pending.entry(id).or_default().extend(ips);
             }
         }
         if !traffic.is_empty() {
@@ -271,6 +308,10 @@ impl Panel {
             }
         }
         if !self.pending.is_empty() {
+            for ips in self.pending.values_mut() {
+                ips.sort_unstable();
+                ips.dedup();
+            }
             match self.post("alive", &self.pending).await {
                 Ok(()) => self.pending.clear(),
                 Err(e) => tracing::warn!(%e,"retaining online report"),

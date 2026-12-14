@@ -1,12 +1,12 @@
 use crate::{
     config::{Config, Node},
     inbound,
-    panel::Panel,
+    panel::{Panel, Unreported},
     relay::Service,
     route::Router,
     tls,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow};
 use arc_swap::ArcSwap;
 use std::{
     collections::HashMap,
@@ -17,8 +17,8 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    signal::unix::{SignalKind, signal},
-    sync::watch,
+    signal::unix::{Signal, SignalKind, signal},
+    sync::{oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::{self, MissedTickBehavior},
 };
@@ -36,7 +36,10 @@ struct Ready {
 struct Running {
     stop: CancellationToken,
     listener: watch::Receiver<Listener>,
-    task: JoinHandle<()>,
+    // All supported nodes are UniProxy Trojan nodes. Listener ports may change.
+    identity: (String, u64),
+    from_old: Option<oneshot::Sender<Unreported>>,
+    task: JoinHandle<Unreported>,
 }
 fn address(node: &Node, port: u16) -> SocketAddr {
     SocketAddr::new(
@@ -84,7 +87,31 @@ async fn prepare(config: &Config, router: Arc<Router>, old: &[Running]) -> Resul
     Ok(nodes)
 }
 
-fn stamp(file: &Path) -> Option<(SystemTime, u64)> {
+type Stamp = Option<(SystemTime, u64)>;
+
+struct ReloadFailure {
+    stamp: Stamp,
+    delay: Duration,
+    retry_at: time::Instant,
+}
+impl ReloadFailure {
+    fn record(previous: Option<Self>, stamp: Stamp, now: time::Instant) -> Self {
+        let delay = match previous {
+            Some(last) if last.stamp == stamp => (last.delay * 2).min(Duration::from_secs(30)),
+            _ => Duration::from_secs(2),
+        };
+        Self {
+            stamp,
+            delay,
+            retry_at: now + delay,
+        }
+    }
+    fn waiting(&self, stamp: Stamp, now: time::Instant) -> bool {
+        self.stamp == stamp && now < self.retry_at
+    }
+}
+
+fn stamp(file: &Path) -> Stamp {
     let metadata = std::fs::metadata(file).ok()?;
     Some((metadata.modified().ok()?, metadata.len()))
 }
@@ -96,6 +123,9 @@ fn start(ready: Ready) -> Running {
         listener,
         mut acceptor,
     } = ready;
+    let api = &panel.node.api_config;
+    let identity = (api.api_host.trim_end_matches('/').to_owned(), api.node_id);
+    let (from_old, mut prior) = oneshot::channel();
     let stop = CancellationToken::new();
     let cancelled = stop.clone();
     let (tx, listener) = watch::channel(listener);
@@ -164,57 +194,111 @@ fn start(ready: Ready) -> Running {
                 if let Err(e) = panel.refresh_users().await {
                     tracing::warn!(id,%e,"user update failed")
                 }
-                panel.report().await;
+                panel.report(&mut prior).await;
             }
         };
         tokio::select! {_=accept=>(),_=update=>(),_=cancelled.cancelled()=>()}
         connections.shutdown().await;
-        let _ = time::timeout(Duration::from_secs(5), panel.report()).await;
+        let _ = time::timeout(Duration::from_secs(5), panel.report(&mut prior)).await;
+        panel.into_unreported()
     });
     Running {
         stop,
         listener,
+        identity,
+        from_old: Some(from_old),
         task,
     }
 }
-async fn stop(nodes: Vec<Running>) {
+
+async fn stop(nodes: Vec<Running>, replacements: &mut [Running]) {
+    let mut counts = HashMap::new();
+    for n in nodes.iter().chain(replacements.iter()) {
+        *counts.entry(n.identity.clone()).or_insert(0usize) += 1;
+    }
     for n in &nodes {
         n.stop.cancel();
     }
     for n in nodes {
-        if let Err(err) = n.task.await {
-            tracing::error!(%err,"node task failed")
+        match n.task.await {
+            Ok(rest) if !rest.is_empty() => {
+                // Transfer only between an unambiguous old/new pair. A deleted
+                // node or an unrelated panel with the same UID must never match.
+                if counts[&n.identity] == 2
+                    && let Some(new) = replacements.iter_mut().find(|r| r.identity == n.identity)
+                    && let Some(tx) = new.from_old.take()
+                    && tx.send(rest).is_ok()
+                {
+                    continue;
+                }
+                tracing::warn!(
+                    id = n.identity.1,
+                    "unreported data has no unique replacement"
+                );
+            }
+            Err(err) => tracing::error!(%err,"node task failed"),
+            _ => (),
         }
     }
 }
+fn signals() -> Result<[Signal; 3]> {
+    Ok([
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::interrupt())?,
+        signal(SignalKind::hangup())?,
+    ])
+}
+
 pub async fn run(
     path: PathBuf,
     assets: Option<PathBuf>,
     cfg: Config,
     router: Router,
 ) -> Result<()> {
-    let mut term = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut reload = signal(SignalKind::hangup())?;
-    let mut last = stamp(&path);
-    let mut nodes = prepare(&cfg, Arc::new(router), &[])
+    let signals = signals()?;
+    let last = stamp(&path);
+    let nodes = prepare(&cfg, Arc::new(router), &[])
         .await?
         .into_iter()
         .map(start)
         .collect::<Vec<_>>();
     drop(cfg);
+    supervise(path, assets, last, nodes, signals).await
+}
+
+async fn supervise(
+    path: PathBuf,
+    assets: Option<PathBuf>,
+    mut last: Stamp,
+    mut nodes: Vec<Running>,
+    [mut term, mut interrupt, mut reload]: [Signal; 3],
+) -> Result<()> {
     let mut tick = time::interval(Duration::from_secs(2));
-    loop {
-        tokio::select! {
-            _=term.recv()=>break,
-            _=interrupt.recv()=>break,
-            _=reload.recv()=>(),
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut failure: Option<ReloadFailure> = None;
+    let outcome = loop {
+        let next_stamp = tokio::select! {
+            _=term.recv()=>break Ok(()),
+            _=interrupt.recv()=>break Ok(()),
+            _=reload.recv()=>{
+                failure = None;
+                stamp(&path)
+            },
             _=tick.tick()=>{
-                ensure!(nodes.iter().all(|n|!n.task.is_finished()),"node stopped unexpectedly");
-                if stamp(&path)==last{continue}
+                if nodes.iter().any(|n| n.task.is_finished()) {
+                    break Err(anyhow!("node stopped unexpectedly"));
+                }
+                let current = stamp(&path);
+                if current == last {
+                    failure = None;
+                    continue;
+                }
+                if failure.as_ref().is_some_and(|f| f.waiting(current, time::Instant::now())) {
+                    continue;
+                }
+                current
             }
-        }
-        let next_stamp = stamp(&path);
+        };
         let prepare_reload = async {
             let updated = Config::read(&path, assets.as_deref())?;
             let router = Arc::new(Router::new(&updated)?);
@@ -227,13 +311,72 @@ pub async fn run(
                     n.stop.cancel()
                 }
                 nodes = ready.into_iter().map(start).collect();
-                stop(previous).await;
+                stop(previous, &mut nodes).await;
                 last = next_stamp;
+                failure = None;
                 tracing::info!("configuration reloaded");
             }
-            Err(e) => tracing::error!(%e,"reload rejected, previous nodes retained"),
+            Err(e) => {
+                let f = ReloadFailure::record(failure, next_stamp, time::Instant::now());
+                tracing::error!(%e,retry_secs=f.delay.as_secs(),"reload rejected, previous nodes retained");
+                failure = Some(f);
+            }
         }
+    };
+    stop(nodes, &mut []).await;
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_is_capped_and_applies_only_to_the_failed_revision() {
+        let now = time::Instant::now();
+        let changed = Some((SystemTime::UNIX_EPOCH, 12));
+        let mut last = None;
+        for n in [2, 4, 8, 16, 30, 30] {
+            let failure = ReloadFailure::record(last, None, now);
+            assert_eq!(failure.delay.as_secs(), n);
+            assert!(failure.waiting(None, now));
+            assert!(!failure.waiting(None, now + Duration::from_secs(n)));
+            assert!(!failure.waiting(changed, now));
+            last = Some(failure);
+        }
+        assert_eq!(ReloadFailure::record(last, changed, now).delay.as_secs(), 2);
     }
-    stop(nodes).await;
-    Ok(())
+
+    #[tokio::test]
+    async fn failed_node_still_joins_the_healthy_node() {
+        let socket = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let (_, listener) = watch::channel(socket);
+        let finished = CancellationToken::new();
+        let make_node = |id| {
+            let stop = CancellationToken::new();
+            let cancelled = stop.clone();
+            let finished = finished.clone();
+            Running {
+                stop,
+                listener: listener.clone(),
+                identity: ("test".into(), id),
+                from_old: None,
+                task: tokio::spawn(async move {
+                    if id == 2 {
+                        cancelled.cancelled().await;
+                        tokio::task::yield_now().await;
+                        finished.cancel();
+                    }
+                    Unreported::default()
+                }),
+            }
+        };
+        let nodes = vec![make_node(1), make_node(2)];
+        while !nodes[0].task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let result = supervise(PathBuf::new(), None, None, nodes, signals().unwrap()).await;
+        assert_eq!(result.unwrap_err().to_string(), "node stopped unexpectedly");
+        assert!(finished.is_cancelled());
+    }
 }

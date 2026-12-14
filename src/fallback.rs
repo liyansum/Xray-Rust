@@ -156,7 +156,12 @@ pub async fn run(
         .1;
     let (mut r, mut w): (crate::vision::Input, crate::vision::Output) =
         if rule.dest.starts_with('/') {
-            let s = tokio::net::UnixStream::connect(&rule.dest).await?;
+            let s = timeout(
+                limits.handshake(),
+                tokio::net::UnixStream::connect(&rule.dest),
+            )
+            .await
+            .context("Unix fallback connect timeout")??;
             let (r, w) = s.into_split();
             (Box::new(r), Box::new(w))
         } else {

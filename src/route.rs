@@ -9,7 +9,7 @@ use serde::Deserialize;
 pub use shadowsocks::relay::socks5::Address as Addr;
 use shadowsocks::{ServerConfig, context::SharedContext};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -69,6 +69,17 @@ pub enum Via {
     Block,
     Shadowsocks(SharedContext, Box<ServerConfig>),
 }
+
+/// Only explicit policy decisions may be reused after a failed UDP route.
+#[derive(Debug)]
+pub struct Blocked(&'static str);
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Blocked {}
+
 impl Via {
     fn direct(strategy: &str, bind: Option<IpAddr>) -> Result<Self> {
         let strategy = strategy.to_ascii_lowercase();
@@ -294,7 +305,7 @@ impl Router {
         let network = if udp { "udp" } else { "tcp" };
         ensure!(
             policy.audit.is_empty() || !policy.audit.is_match(&format!("{network}:{addr}")),
-            "blocked by audit rule"
+            Blocked("blocked by audit rule")
         );
         let mut ips = vec![];
         let name = match &addr {
@@ -325,7 +336,7 @@ impl Router {
         });
         tracing::info!(target:"access",%source,%network,%addr,%tag);
         match via.as_ref() {
-            Via::Block => bail!("blocked by route"),
+            Via::Block => bail!(Blocked("blocked by route")),
             Via::Shadowsocks(..) => ips.clear(),
             Via::Direct { strategy, bind } => {
                 if !name.is_empty() {
@@ -342,12 +353,12 @@ impl Router {
                     if strategy.ends_with("ipv6") {
                         ips.retain(IpAddr::is_ipv6)
                     }
-                    if strategy.ends_with("4v6") {
-                        ips.sort_by_key(IpAddr::is_ipv6)
-                    }
-                    if strategy.ends_with("6v4") {
-                        ips.sort_by_key(IpAddr::is_ipv4)
-                    }
+                }
+                if ips.len() > 1 {
+                    let mut seen = HashSet::with_capacity(ips.len());
+                    ips.retain(|ip| seen.insert(*ip));
+                    // UseIP prefers IPv4. Respect explicit IPv6-first outbounds.
+                    ips.sort_by_key(|ip| ip.is_ipv6() != strategy.ends_with("6v4"));
                 }
                 if let Some(bind) = bind {
                     ips.retain(|ip| ip.is_ipv4() == bind.is_ipv4())

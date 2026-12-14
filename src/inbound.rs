@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwap;
 use prost::Message;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::TcpStream,
@@ -28,8 +28,10 @@ struct Addons {
 enum Body {
     Tcp(Addr),
     Udp(Framing),
-    Mux,
-    Any,
+    Mux {
+        anytls: bool,
+        activity: Arc<relay::Activity>,
+    },
 }
 enum Protocol {
     Trojan,
@@ -127,7 +129,10 @@ async fn parse(
             match r.read_u8().await? {
                 1 => Body::Tcp(Format::Vless.read(&mut r).await?),
                 2 => Body::Udp(Framing::Fixed(Format::Vless.read(&mut r).await?)),
-                3 => Body::Mux,
+                3 => Body::Mux {
+                    anytls: false,
+                    activity: Arc::default(),
+                },
                 _ => bail!("unknown VLESS command"),
             }
         }
@@ -137,7 +142,10 @@ async fn parse(
                 tokio::io::copy(&mut (&mut r).take(len), &mut tokio::io::sink()).await? == len,
                 "short AnyTLS padding"
             );
-            Body::Any
+            Body::Mux {
+                anytls: true,
+                activity: Arc::default(),
+            }
         }
     };
     let remaining = r.into_inner().0.len();
@@ -168,6 +176,7 @@ fn split(
     peer: Peer,
     mut prelude: Prelude,
     raw: Option<TcpStream>,
+    vision_end: Option<Arc<AtomicBool>>,
 ) -> Accepted {
     let (r, w) = tokio::io::split(io);
     let mut reader = if prelude.request.is_some() && !prelude.rest.is_empty() {
@@ -188,6 +197,7 @@ fn split(
             raw,
             req.user.uuid,
             matches!(req.body, Body::Tcp(_)),
+            vision_end,
         );
     }
     Accepted {
@@ -217,24 +227,23 @@ async fn handshake(
         peer.alpn =
             String::from_utf8_lossy(session.alpn_protocol().unwrap_or_default()).to_string();
         let prelude = parse(&mut crate::tls::OneRecord(&mut stream), users, true, tls13).await?;
-        let raw = if prelude
-            .request
-            .as_ref()
-            .is_some_and(|r| r.vision && matches!(r.body, Body::Tcp(_)))
+        if let Some(Request {
+            body: Body::Mux { activity, .. },
+            ..
+        }) = &prelude.request
         {
-            Some(relay::duplicate(&stream.get_ref().0.socket)?)
-        } else {
-            stream.get_mut().0.limited = false;
-            if prelude.request.as_ref().is_some_and(|r| r.vision) {
-                Some(relay::duplicate(&stream.get_ref().0.socket)?)
-            } else {
-                None
-            }
-        };
-        Ok(split(stream, peer, prelude, raw))
+            stream.get_mut().0.write_activity = Some(activity.clone());
+        }
+        let io = &mut stream.get_mut().0;
+        let vision = prelude.request.as_ref().filter(|req| req.vision);
+        io.limited = vision.is_some_and(|req| matches!(req.body, Body::Tcp(_)));
+        let raw = vision.map(|_| relay::duplicate(&io.socket)).transpose()?;
+        let end = io.limited.then(Arc::default);
+        io.vision_end.clone_from(&end);
+        Ok(split(stream, peer, prelude, raw, end))
     } else {
         let prelude = parse(&mut socket, users, false, false).await?;
-        Ok(split(socket, peer, prelude, None))
+        Ok(split(socket, peer, prelude, None, None))
     }
 }
 
@@ -280,8 +289,7 @@ pub async fn serve(
             match req.body{
                 Body::Tcp(addr)=>relay::tcp(&ctx,addr,reader,&mut Sink::Single(writer)).await,
                 Body::Udp(mode)=>udp::run(&ctx,reader,&mut Sink::Single(writer),mode).await,
-                Body::Any=>mux::run(&ctx,reader,writer,true,false).await,
-                Body::Mux=>mux::run(&ctx,reader,writer,false,req.vision).await,
+                Body::Mux { anytls, activity } => mux::run(&ctx, reader, writer, anytls, req.vision, activity).await,
             }
         }=>result,
     }

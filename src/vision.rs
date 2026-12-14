@@ -5,6 +5,10 @@ use anyhow::Result;
 use std::{
     io,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     task::{Context, Poll, ready},
 };
 use tokio::{
@@ -28,6 +32,7 @@ struct Decode {
     direct: bool,
     done: bool,
     raw: OwnedReadHalf,
+    end: Option<Arc<AtomicBool>>,
 }
 pub struct Reader {
     inner: Input,
@@ -103,7 +108,13 @@ impl AsyncRead for Reader {
             }
             match v.header[16] {
                 0 => v.filled = 16,
-                1 => v.done = true,
+                1 => {
+                    v.done = true;
+                    // Signal only after the entire End frame, including padding.
+                    if let Some(end) = v.end.take() {
+                        end.store(true, Relaxed);
+                    }
+                }
                 2 if v.tcp => v.direct = true,
                 2 => return Poll::Ready(Err(io::ErrorKind::InvalidData.into())),
                 _ => unreachable!(),
@@ -288,7 +299,14 @@ impl Writer {
         self.inner.shutdown().await
     }
 }
-pub fn enable(reader: &mut Reader, writer: &mut Writer, raw: TcpStream, uuid: [u8; 16], tcp: bool) {
+pub fn enable(
+    reader: &mut Reader,
+    writer: &mut Writer,
+    raw: TcpStream,
+    uuid: [u8; 16],
+    tcp: bool,
+    end: Option<Arc<AtomicBool>>,
+) {
     let (rx, tx) = raw.into_split();
     reader.vision = Some(Decode {
         tcp,
@@ -300,6 +318,7 @@ pub fn enable(reader: &mut Reader, writer: &mut Writer, raw: TcpStream, uuid: [u
         direct: false,
         done: false,
         raw: rx,
+        end,
     });
     writer.vision = Some(Encode {
         first: Some(uuid),
@@ -314,6 +333,49 @@ pub fn enable(reader: &mut Reader, writer: &mut Writer, raw: TcpStream, uuid: [u
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_a_complete_uplink_end_releases_record_reads() {
+        use futures_util::FutureExt;
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for command in [1, 2] {
+            let raw = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut peer = listener.accept().await.unwrap().0;
+            let (mut tx, rx) = tokio::io::duplex(128);
+            let mut reader = Reader::new(Box::new(rx));
+            let mut writer = Writer::new(Box::new(tokio::io::sink()), false);
+            let end = Arc::new(AtomicBool::new(false));
+            enable(
+                &mut reader,
+                &mut writer,
+                raw,
+                [0; 16],
+                true,
+                Some(end.clone()),
+            );
+            // A downlink End must not change the uplink mode.
+            writer.send(b"HTTP/1.1 200 OK").await.unwrap();
+            tx.write_all(&[0; 16]).await.unwrap();
+            tx.write_all(&[0, 0, 1, 0, 0, 42, command, 0, 1, 0, 2, 43, 0])
+                .await
+                .unwrap();
+            assert_eq!(reader.read_u8().await.unwrap(), 42);
+            assert_eq!(reader.read_u8().await.unwrap(), 43);
+            assert!(reader.read_u8().now_or_never().is_none());
+            assert!(!end.load(Relaxed));
+            tx.write_all(&[0, 44]).await.unwrap();
+            peer.write_all(&[45]).await.unwrap();
+            assert_eq!(
+                reader.read_u8().await.unwrap(),
+                if command == 1 { 44 } else { 45 }
+            );
+            assert_eq!(end.load(Relaxed), command == 1);
+            assert_eq!(reader.direct().is_some(), command == 2);
+        }
+    }
+
     fn flight() -> Vec<u8> {
         let mut hello = vec![3, 3];
         hello.resize(34, 0);

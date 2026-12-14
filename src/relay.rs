@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, bail};
 use arc_swap::ArcSwap;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use shadowsocks::ProxyClientStream;
 use std::{
     io,
@@ -69,6 +70,9 @@ impl Default for Activity {
     }
 }
 impl Activity {
+    pub fn last_seen(&self) -> tokio::time::Instant {
+        self.started + Duration::from_millis(self.last.load(Relaxed))
+    }
     pub fn mark(&self) {
         self.last
             .store(self.started.elapsed().as_millis() as u64, Relaxed);
@@ -88,9 +92,11 @@ pub enum Sink {
     Stream(Stream),
 }
 impl Sink {
-    pub async fn send(&mut self, data: &[u8]) -> Result<()> {
+    // An AnyTLS peer may close its stream while its upload is still draining.
+    // Suppressed replies must not contribute to downstream billing.
+    pub async fn send(&mut self, data: &[u8]) -> Result<bool> {
         match self {
-            Self::Single(w) => w.send(data).await,
+            Self::Single(w) => w.send(data).await.map(|_| true),
             Self::Stream(s) => s.send(data).await,
         }
     }
@@ -112,34 +118,74 @@ impl Sink {
         }
     }
 }
-async fn dial(addresses: &[SocketAddr], bind: Option<IpAddr>) -> Result<TcpStream> {
-    let mut last = None;
-    for addr in addresses {
-        let connection = async {
-            if let Some(ip) = bind {
-                let socket = if ip.is_ipv4() {
-                    TcpSocket::new_v4()?
-                } else {
-                    TcpSocket::new_v6()?
-                };
-                socket.bind((ip, 0).into())?;
-                socket.connect(*addr).await
+const DIAL_DELAY: Duration = Duration::from_millis(250);
+const DIAL_PARALLELISM: usize = 3;
+
+async fn connect(addr: SocketAddr, bind: Option<IpAddr>) -> io::Result<TcpStream> {
+    let attempt = async {
+        if let Some(ip) = bind {
+            let socket = if ip.is_ipv4() {
+                TcpSocket::new_v4()?
             } else {
-                TcpStream::connect(*addr).await
-            }
-        };
-        match timeout(Duration::from_secs(5), connection).await {
-            Ok(Ok(socket)) => {
-                socket.set_nodelay(true)?;
-                return Ok(socket);
-            }
-            Ok(Err(e)) => last = Some(e),
-            Err(_) => last = Some(io::ErrorKind::TimedOut.into()),
+                TcpSocket::new_v6()?
+            };
+            socket.bind((ip, 0).into())?;
+            socket.connect(addr).await
+        } else {
+            TcpStream::connect(addr).await
+        }
+    };
+    let socket = timeout(Duration::from_secs(5), attempt).await??;
+    socket.set_nodelay(true)?;
+    Ok(socket)
+}
+
+// Routing groups addresses by family, preferred first. Interleave TCP only.
+// Preserve the order within each family and drain either one if the other runs out.
+fn dial_order(addresses: &[SocketAddr]) -> impl Iterator<Item = SocketAddr> + '_ {
+    let prefer_v4 = addresses.first().is_some_and(SocketAddr::is_ipv4);
+    let split = addresses.partition_point(|a| a.is_ipv4() == prefer_v4);
+    let (primary, other) = addresses.split_at(split);
+    let (mut primary, mut other) = (primary.iter(), other.iter());
+    let mut slot = 0;
+    std::iter::from_fn(move || {
+        slot = (slot + 1) % 3;
+        if slot == 0 {
+            other.next().or_else(|| primary.next())
+        } else {
+            primary.next().or_else(|| other.next())
+        }
+    })
+    .copied()
+}
+
+async fn dial<T, F: Future<Output = io::Result<T>>>(
+    addresses: &[SocketAddr],
+    attempt: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    if let [addr] = addresses {
+        return attempt(*addr).await;
+    }
+    let mut queue = dial_order(addresses).peekable();
+    let mut pending = FuturesUnordered::new();
+    let mut last = io::ErrorKind::AddrNotAvailable.into();
+    loop {
+        if let Some(addr) = queue.next() {
+            pending.push(attempt(addr));
+        }
+        let can_add = pending.len() < DIAL_PARALLELISM && queue.peek().is_some();
+        // Prefer an already completed connect over starting an extra handshake.
+        // Failure frees a slot immediately. Returning drops all other sockets.
+        tokio::select! {
+            biased;
+            result = pending.next() => match result {
+                Some(Ok(socket)) => return Ok(socket),
+                Some(Err(e)) => last = e,
+                None => return Err(last),
+            },
+            _ = tokio::time::sleep(DIAL_DELAY), if can_add => {}
         }
     }
-    Err(last
-        .unwrap_or(io::ErrorKind::AddrNotAvailable.into())
-        .into())
 }
 enum Remote {
     Raw(TcpStream),
@@ -148,7 +194,9 @@ enum Remote {
 impl Remote {
     async fn open(target: Target) -> Result<Self> {
         match target.via.as_ref() {
-            Via::Direct { bind, .. } => Ok(Self::Raw(dial(&target.addresses, *bind).await?)),
+            Via::Direct { bind, .. } => Ok(Self::Raw(
+                dial(&target.addresses, |addr| connect(addr, *bind)).await?,
+            )),
             Via::Shadowsocks(ctx, server) => {
                 let mut proxy =
                     ProxyClientStream::connect(ctx.clone(), server, target.addr).await?;
@@ -262,9 +310,10 @@ pub async fn tcp(
             if n == 0 {
                 break;
             }
-            writer.send(&buffer[..n]).await?;
-            meter.down.fetch_add(n as u64, Relaxed);
-            activity.mark();
+            if writer.send(&buffer[..n]).await? {
+                meter.down.fetch_add(n as u64, Relaxed);
+                activity.mark();
+            }
             if n == buffer.len() && n < max {
                 buffer.resize((n * 4).min(max), 0)
             }
@@ -285,11 +334,32 @@ pub async fn run_pair(
 ) -> Result<()> {
     tokio::pin!(up, down);
     tokio::select! {
-        res=&mut up=>{res?;if limits.downlink_only>0{timeout(Duration::from_secs(limits.downlink_only),down).await.context("downlink timeout")??}},
-        res=&mut down=>{res?;if limits.uplink_only>0{timeout(Duration::from_secs(limits.uplink_only),up).await.context("uplink timeout")??}},
-        _=activity.expired(limits.idle())=>bail!("idle timeout"),
+        res = &mut up => {
+            res?;
+            remaining(activity, limits.downlink_only, down).await.context("downlink")?;
+        }
+        res = &mut down => {
+            res?;
+            remaining(activity, limits.uplink_only, up).await.context("uplink")?;
+        }
+        _ = activity.expired(limits.idle()) => bail!("idle timeout"),
     }
     Ok(())
+}
+async fn remaining(
+    activity: &Activity,
+    seconds: u64,
+    transfer: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    if seconds == 0 {
+        return Ok(());
+    }
+    // Start a fresh inactivity window at EOF, even after a long quiet period.
+    activity.mark();
+    tokio::select! {
+        result = transfer => result,
+        _ = activity.expired(Duration::from_secs(seconds)) => bail!("idle timeout"),
+    }
 }
 #[cfg(target_os = "linux")]
 async fn splice(
@@ -345,4 +415,146 @@ async fn splice(
     _activity: &Activity,
 ) -> io::Result<bool> {
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn tcp_family_order_preserves_preference_and_leftovers() {
+        let v4 = |n| SocketAddr::from(([127, 0, 0, n], 443));
+        let v6 = |n| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, n], 443));
+        let order = |addrs: &[SocketAddr]| dial_order(addrs).collect::<Vec<_>>();
+        assert_eq!(
+            order(&[v4(1), v4(2), v4(3), v4(4), v6(1), v6(2)]),
+            [v4(1), v4(2), v6(1), v4(3), v4(4), v6(2)]
+        );
+        assert_eq!(
+            order(&[v6(1), v6(2), v6(3), v4(1)]),
+            [v6(1), v6(2), v4(1), v6(3)]
+        );
+        for addrs in [
+            vec![v4(1), v6(1), v6(2), v6(3)],
+            vec![v6(1), v6(2), v6(3), v6(4)],
+            vec![v4(1), v4(2), v4(3), v4(4)],
+            vec![],
+        ] {
+            assert_eq!(order(&addrs), addrs);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn staggered_dial_caps_pending_and_drops_losers() {
+        use std::cell::RefCell;
+        use tokio::time::{Instant, sleep};
+        let addrs = [1, 2, 3, 4, 5].map(|n| SocketAddr::from(([127, 0, 0, n], n as u16)));
+        let start = Instant::now();
+        let calls = RefCell::new(Vec::new());
+        let guard = Arc::new(());
+        let winner = dial(&addrs, |addr| {
+            let active = guard.clone();
+            let calls = &calls;
+            async move {
+                assert!(Arc::strong_count(&active) <= 4);
+                calls
+                    .borrow_mut()
+                    .push((addr.port(), start.elapsed().as_millis()));
+                match addr.port() {
+                    1 => {
+                        sleep(Duration::from_millis(1100)).await;
+                        Err(io::ErrorKind::TimedOut.into())
+                    }
+                    4 => Ok(addr),
+                    _ => std::future::pending().await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(winner, addrs[3]);
+        assert_eq!(*calls.borrow(), [(1, 0), (2, 250), (3, 500), (4, 1100)]);
+        assert_eq!(Arc::strong_count(&guard), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_refusal_does_not_wait_and_fast_success_stops_queue() {
+        let addrs = [1, 2, 3].map(|n| SocketAddr::from(([127, 0, 0, n], 443)));
+        let start = tokio::time::Instant::now();
+        let winner = dial(&addrs, |addr| async move {
+            if addr == addrs[0] {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            assert_eq!(addr, addrs[1]);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(addr)
+        })
+        .await
+        .unwrap();
+        assert_eq!(winner, addrs[1]);
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        let err = dial(&addrs, |_| async {
+            Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn fast_dial_stops_at_first_success_and_retries_on_refusal() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addrs = [first.local_addr().unwrap(), second.local_addr().unwrap()];
+        let conn = dial(&addrs, |addr| connect(addr, None)).await.unwrap();
+        assert_eq!(conn.peer_addr().unwrap(), addrs[0]);
+        // Even a cancelled racing connect would leave an extra handshake here.
+        assert!(
+            timeout(Duration::from_millis(50), second.accept())
+                .await
+                .is_err()
+        );
+        drop(conn);
+        drop(first);
+        let fallback = dial(&addrs, |addr| connect(addr, Some(addrs[0].ip())))
+            .await
+            .unwrap();
+        assert_eq!(fallback.peer_addr().unwrap(), addrs[1]);
+        assert_eq!(
+            second.accept().await.unwrap().1,
+            fallback.local_addr().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn half_close_is_inactivity_in_either_direction() {
+        let activity = Activity::default();
+        let limits = Limits {
+            uplink_only: 1,
+            downlink_only: 1,
+            ..Limits::default()
+        };
+        let active = || async {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                activity.mark();
+            }
+            Ok(())
+        };
+        let (up, down) = tokio::join!(
+            run_pair(limits, &activity, active(), async { Ok(()) }),
+            run_pair(limits, &activity, async { Ok(()) }, active())
+        );
+        up.unwrap();
+        down.unwrap();
+        assert!(
+            remaining(&activity, 1, std::future::pending())
+                .await
+                .is_err()
+        );
+        remaining(&activity, 0, async { panic!("zero must not poll") })
+            .await
+            .unwrap();
+    }
 }

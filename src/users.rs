@@ -38,8 +38,11 @@ pub struct Meter {
     devices: Mutex<Devices>,
 }
 impl Meter {
+    pub fn take_bytes(&self) -> [u64; 2] {
+        [self.up.swap(0, Relaxed), self.down.swap(0, Relaxed)]
+    }
     pub fn drain(&self) -> ([u64; 2], Vec<IpAddr>) {
-        let bytes = [self.up.swap(0, Relaxed), self.down.swap(0, Relaxed)];
+        let bytes = self.take_bytes();
         let mut devices = self.devices.lock().unwrap();
         let mut online = std::mem::take(&mut devices.current);
         online.extend(devices.active.keys().copied());

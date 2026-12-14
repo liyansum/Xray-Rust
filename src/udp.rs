@@ -1,26 +1,31 @@
 use crate::{
     address::Format,
     relay::{Activity, Session, Sink},
-    route::{Addr, Target, Via},
+    route::{Addr, Blocked, Target, Via},
     vision::Reader,
 };
 use anyhow::{Result, bail, ensure};
 use shadowsocks::ProxySocket;
 use std::{
+    cell::RefCell,
     collections::HashMap,
+    future::poll_fn,
+    io,
     net::IpAddr,
     sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, ReadBuf},
     net::UdpSocket,
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
 pub enum Framing {
     Fixed(Addr),
     Trojan,
@@ -43,34 +48,77 @@ impl Framing {
         r.read_exact(buf).await?;
         Ok(dest)
     }
-    async fn write(
-        &self,
-        sink: &mut Sink,
-        src: &Addr,
-        data: &[u8],
-        buf: &mut Vec<u8>,
-    ) -> Result<()> {
-        buf.clear();
+    // Frame directly from the receive buffer. XUDP IDs belong to the current
+    // stream and may change while a reply is queued for a detached association.
+    fn reply(&self, src: Addr, data: &[u8]) -> Reply {
+        let header = match self {
+            Self::Trojan => src.serialized_len() + 4,
+            Self::Uot => src.serialized_len() + 2,
+            Self::Fixed(_) => 2,
+            Self::Xudp(_) => 0,
+        };
+        let size = header + data.len();
+        let mut bytes = if size <= SMALL_PACKET {
+            PACKETS
+                .with_borrow_mut(Vec::pop)
+                .unwrap_or_else(|| Vec::with_capacity(SMALL_PACKET))
+        } else {
+            Vec::with_capacity(size)
+        };
         match self {
-            Self::Trojan => Format::Socks.put(src, buf),
-            Self::Uot => Format::Uot.put(src, buf),
-            Self::Fixed(_) => (),
-            Self::Xudp(_) => {
-                if let Sink::Stream(s) = sink {
-                    return s.packet(src, data).await;
-                } else {
-                    bail!("no mux stream")
-                }
+            Self::Trojan => Format::Socks.put(&src, &mut bytes),
+            Self::Uot => Format::Uot.put(&src, &mut bytes),
+            _ => (),
+        }
+        if header != 0 {
+            bytes.extend((data.len() as u16).to_be_bytes());
+            if matches!(self, Self::Trojan) {
+                bytes.extend(b"\r\n");
             }
         }
-        buf.extend((data.len() as u16).to_be_bytes());
-        if matches!(self, Self::Trojan) {
-            buf.extend(b"\r\n");
+        bytes.extend_from_slice(data);
+        Reply {
+            bytes,
+            xudp: (header == 0).then_some(src),
+            len: data.len(),
         }
-        buf.extend(data);
-        sink.send(buf).await
     }
 }
+
+const GROUP_QUEUE: usize = 64;
+const FLOW_QUEUE: usize = 32;
+const SMALL_PACKET: usize = 2048;
+thread_local! {
+    // Borrow only during a single synchronous poll, never across an await.
+    static RECEIVE: RefCell<Vec<u8>> = RefCell::new(vec![0; 65536]);
+    static PACKETS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+struct Reply {
+    bytes: Vec<u8>,
+    xudp: Option<Addr>,
+    len: usize,
+}
+impl Reply {
+    async fn write(&self, sink: &mut Sink) -> Result<bool> {
+        match (&self.xudp, sink) {
+            (Some(src), Sink::Stream(s)) => s.packet(src, &self.bytes).await,
+            (Some(_), _) => bail!("no mux stream"),
+            (None, sink) => sink.send(&self.bytes).await,
+        }
+    }
+    fn recycle(mut self) {
+        if self.bytes.capacity() <= SMALL_PACKET {
+            self.bytes.clear();
+            PACKETS.with_borrow_mut(|pool| {
+                if pool.len() < FLOW_QUEUE {
+                    pool.push(self.bytes);
+                }
+            });
+        }
+    }
+}
+type Queued = (Reply, OwnedSemaphorePermit);
+
 enum Socket {
     Direct(UdpSocket),
     Shadowsocks(Box<ProxySocket<shadowsocks::net::UdpSocket>>),
@@ -80,17 +128,28 @@ impl Socket {
         match t.via.as_ref() {
             Via::Block => bail!("blocked"),
             Via::Direct { bind, .. } => {
-                let dst = t.addresses[0];
-                let local = bind.unwrap_or_else(|| {
-                    if dst.is_ipv4() {
-                        [0; 4].into()
-                    } else {
-                        [0; 16].into()
+                let mut last = io::ErrorKind::AddrNotAvailable.into();
+                for &dst in &t.addresses {
+                    let local = bind.unwrap_or_else(|| {
+                        if dst.is_ipv4() {
+                            [0; 4].into()
+                        } else {
+                            [0; 16].into()
+                        }
+                    });
+                    // Only retry local setup. A successful UDP connect does not
+                    // establish reachability, and payloads must never be replayed.
+                    let attempt = async {
+                        let socket = UdpSocket::bind((local, 0)).await?;
+                        socket.connect(dst).await?;
+                        io::Result::Ok(socket)
+                    };
+                    match attempt.await {
+                        Ok(socket) => return Ok(Self::Direct(socket)),
+                        Err(e) => last = e,
                     }
-                });
-                let s = UdpSocket::bind((local, 0)).await?;
-                s.connect(dst).await?;
-                Ok(Self::Direct(s))
+                }
+                Err(last.into())
             }
             Via::Shadowsocks(ctx, server) => Ok(Self::Shadowsocks(Box::new(
                 ProxySocket::connect(ctx.clone(), server).await?,
@@ -108,24 +167,66 @@ impl Socket {
         }
         Ok(())
     }
-    async fn recv(&self, data: &mut [u8]) -> Result<(Addr, usize)> {
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         match self {
-            Self::Direct(s) => {
-                let (n, src) = s.recv_from(data).await?;
-                Ok((Addr::SocketAddress(src), n))
-            }
-            Self::Shadowsocks(s) => {
-                let (n, src, _) = s.recv(data).await?;
-                Ok((src, n))
+            Self::Direct(s) => s.poll_recv_ready(cx).map_err(Into::into),
+            Self::Shadowsocks(s) => s.poll_recv_ready(cx).map_err(Into::into),
+        }
+    }
+    fn poll_reply(&self, cx: &mut Context<'_>, mode: &Framing) -> Poll<Result<Reply>> {
+        RECEIVE.with_borrow_mut(|scratch| {
+            let mut buf = ReadBuf::new(scratch);
+            let (src, n) = match self {
+                Self::Direct(s) => {
+                    let src = ready!(s.poll_recv_from(cx, &mut buf))?;
+                    (Addr::SocketAddress(src), buf.filled().len())
+                }
+                Self::Shadowsocks(s) => {
+                    let (n, src, _) = ready!(s.poll_recv(cx, &mut buf))?;
+                    (src, n)
+                }
+            };
+            Poll::Ready(Ok(mode.reply(src, &buf.filled()[..n])))
+        })
+    }
+}
+const FLOW_IDLE: Duration = Duration::from_secs(60);
+const DENIED_TTL: Duration = Duration::from_secs(1);
+const MAX_DENIED: usize = 32;
+
+struct TrackedSocket {
+    socket: Socket,
+    activity: Activity,
+}
+impl TrackedSocket {
+    async fn forward(&self, mode: Framing, send: mpsc::Sender<Queued>) -> Result<()> {
+        let credits = Arc::new(Semaphore::new(FLOW_QUEUE));
+        loop {
+            // Only readable sockets compete for FIFO group capacity. A hot
+            // target cannot occupy every slot or hold an extra packet outside it.
+            poll_fn(|cx| self.socket.poll_ready(cx)).await?;
+            let credit = credits.clone().acquire_owned().await?;
+            let slot = send.reserve().await?;
+            // Readiness can be spurious. Poll once and return both permits
+            // immediately on Pending rather than reserving space for idle peers.
+            let result = poll_fn(|cx| Poll::Ready(self.socket.poll_reply(cx, &mode))).await;
+            if let Poll::Ready(reply) = result {
+                let reply = reply?;
+                self.activity.mark();
+                slot.send((reply, credit));
             }
         }
     }
 }
 struct Flow {
     destination: Addr,
-    socket: Arc<Socket>,
+    io: Arc<TrackedSocket>,
     task: tokio::task::AbortHandle,
-    last: Instant,
+}
+impl Flow {
+    fn active(&self) -> bool {
+        !self.task.is_finished() && self.io.activity.last_seen().elapsed() <= FLOW_IDLE
+    }
 }
 impl Drop for Flow {
     fn drop(&mut self) {
@@ -135,12 +236,12 @@ impl Drop for Flow {
 struct Group {
     flows: HashMap<Addr, Flow>,
     workers: JoinSet<()>,
-    sender: mpsc::Sender<(Addr, Vec<u8>)>,
-    replies: mpsc::Receiver<(Addr, Vec<u8>)>,
+    sender: mpsc::Sender<Queued>,
+    replies: mpsc::Receiver<Queued>,
 }
 impl Default for Group {
     fn default() -> Self {
-        let (sender, replies) = mpsc::channel(32);
+        let (sender, replies) = mpsc::channel(GROUP_QUEUE);
         Self {
             flows: HashMap::new(),
             workers: JoinSet::new(),
@@ -167,77 +268,95 @@ impl Group {
         let upload = async {
             let mut data = vec![];
             let mut policy = ctx.service.policy.load_full();
+            let mut denied = HashMap::<(Addr, &'static str), Instant>::new();
             loop {
                 let addr = mode.read(r, &mut data).await?;
                 activity.mark();
                 if !Arc::ptr_eq(&policy, &ctx.service.policy.load()) {
                     flows.clear();
+                    denied.clear();
                     policy = ctx.service.policy.load_full();
                 }
-                if flows.get(&addr).is_none_or(|f| {
-                    f.task.is_finished() || f.last.elapsed() > Duration::from_secs(60)
-                }) {
-                    while workers.try_join_next().is_some() {}
-                    flows.retain(|_, f| {
-                        !f.task.is_finished() && f.last.elapsed() <= Duration::from_secs(60)
-                    });
-                    if flows.len() >= 256
-                        && let Some(old) = flows
-                            .iter()
-                            .min_by_key(|(_, f)| f.last)
-                            .map(|(k, _)| k.clone())
-                    {
-                        flows.remove(&old);
-                    }
-                    let (destination, protocol) = if ctx.service.ctrl.disable_sniffing {
+                if !flows.get(&addr).is_some_and(Flow::active) {
+                    let key = if ctx.service.ctrl.disable_sniffing {
                         (addr.clone(), "")
                     } else {
                         crate::sniff::datagram(addr.clone(), &data)
                     };
-                    let Ok(t) = ctx.route(destination.clone(), protocol, true).await else {
+                    if denied.get(&key).is_some_and(|at| at.elapsed() < DENIED_TTL) {
                         continue;
+                    }
+                    let t = match ctx
+                        .service
+                        .router
+                        .route(&policy, ctx.source, key.0.clone(), key.1, true)
+                        .await
+                    {
+                        Ok(t) => t,
+                        Err(e) => {
+                            if e.is::<Blocked>() {
+                                if denied.len() >= MAX_DENIED {
+                                    denied.retain(|_, at| at.elapsed() < DENIED_TTL);
+                                }
+                                if denied.len() < MAX_DENIED {
+                                    denied.insert(key, Instant::now());
+                                }
+                            }
+                            continue;
+                        }
                     };
                     let Ok(socket) = Socket::open(&t).await else {
                         continue;
                     };
-                    let socket = Arc::new(socket);
-                    let incoming = socket.clone();
+                    // A failed route or socket creation must never evict a healthy flow.
+                    while workers.try_join_next().is_some() {}
+                    flows.retain(|_, f| f.active());
+                    if flows.len() >= 256
+                        && let Some(old) = flows
+                            .iter()
+                            .min_by_key(|(_, f)| f.io.activity.last_seen())
+                            .map(|(k, _)| k.clone())
+                    {
+                        flows.remove(&old);
+                    }
+                    let io = Arc::new(TrackedSocket {
+                        socket,
+                        activity: Activity::default(),
+                    });
+                    let incoming = io.clone();
                     let send = sender.clone();
+                    let framing = mode.clone();
                     let task = workers.spawn(async move {
-                        let mut buf = vec![0; 65536];
-                        while let Ok((src, n)) = incoming.recv(&mut buf).await {
-                            if send.send((src, buf[..n].to_vec())).await.is_err() {
-                                break;
-                            }
-                        }
+                        let _ = incoming.forward(framing, send).await;
                     });
                     flows.insert(
                         addr.clone(),
                         Flow {
-                            destination,
-                            socket,
+                            destination: key.0,
+                            io,
                             task,
-                            last: Instant::now(),
                         },
                     );
                 }
-                let f = flows.get_mut(&addr).unwrap();
-                f.last = Instant::now();
-                if f.socket.send(&f.destination, &data).await.is_err() {
+                let f = flows.get(&addr).unwrap();
+                if f.io.socket.send(&f.destination, &data).await.is_err() {
                     flows.remove(&addr);
                     continue;
                 }
+                f.io.activity.mark();
                 ctx.user.meter.up.fetch_add(data.len() as u64, Relaxed);
             }
             #[allow(unreachable_code)]
             Result::<()>::Ok(())
         };
         let download = async {
-            let mut buf = vec![];
-            while let Some((src, bytes)) = replies.recv().await {
-                mode.write(w, &src, &bytes, &mut buf).await?;
-                ctx.user.meter.down.fetch_add(bytes.len() as u64, Relaxed);
-                activity.mark();
+            while let Some((reply, credit)) = replies.recv().await {
+                drop(credit);
+                if reply.write(w).await? {
+                    ctx.user.meter.down.fetch_add(reply.len as u64, Relaxed);
+                    activity.mark();
+                }
+                reply.recycle();
             }
             Ok(())
         };
@@ -315,5 +434,81 @@ pub async fn run(
         tokio::select! {biased;_=cancel.cancelled()=>Ok(()),res=group.run(ctx,&mut reader,writer,&mode)=>res}
     } else {
         Group::default().run(ctx, &mut reader, writer, &mode).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn setup_failure_tries_next_address_without_replay() {
+        let dst = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = dst.local_addr().unwrap();
+        let mut t = Target {
+            via: Arc::new(Via::Direct {
+                strategy: "useip".into(),
+                bind: Some(Ipv4Addr::LOCALHOST.into()),
+            }),
+            addr: Addr::SocketAddress(addr),
+            addresses: vec!["[::1]:1".parse().unwrap()],
+        };
+        assert!(Socket::open(&t).await.is_err());
+        t.addresses.push(addr);
+        let s = Socket::open(&t).await.unwrap();
+        s.send(&t.addr, b"ok").await.unwrap();
+        let mut buf = [0; 16];
+        let (n, _) = timeout(Duration::from_secs(1), dst.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ok");
+        assert_eq!(
+            dst.try_recv_from(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_target_leaves_capacity_and_resumes_in_order() {
+        let (tx, mut rx) = mpsc::channel(GROUP_QUEUE);
+        let mut tasks = JoinSet::new();
+        let mut peers = vec![];
+        for _ in 0..2 {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            peer.connect(s.local_addr().unwrap()).await.unwrap();
+            s.connect(peer.local_addr().unwrap()).await.unwrap();
+            let io = TrackedSocket {
+                socket: Socket::Direct(s),
+                activity: Activity::default(),
+            };
+            let send = tx.clone();
+            tasks.spawn(async move { io.forward(Framing::Xudp([0; 8]), send).await });
+            peers.push(peer);
+        }
+        timeout(Duration::from_secs(2), async {
+            for n in 0..FLOW_QUEUE + 8 {
+                peers[0].send(&[n as u8]).await.unwrap();
+            }
+            while rx.len() < FLOW_QUEUE {
+                tokio::task::yield_now().await
+            }
+            peers[1].send(&[255]).await.unwrap();
+            while rx.len() <= FLOW_QUEUE {
+                tokio::task::yield_now().await
+            }
+            assert_eq!(rx.len(), FLOW_QUEUE + 1);
+            for n in (0..FLOW_QUEUE)
+                .chain([255])
+                .chain(FLOW_QUEUE..FLOW_QUEUE + 8)
+            {
+                let (packet, _credit) = rx.recv().await.unwrap();
+                assert_eq!(packet.bytes, [n as u8]);
+            }
+        })
+        .await
+        .unwrap();
     }
 }
