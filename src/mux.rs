@@ -30,7 +30,7 @@ use tokio_util::io::StreamReader;
 const PADDING:&[u8]=b"stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
 const UOT: &str = "sp.v2.udp-over-tcp.arpa";
 const STREAM_QUEUE: usize = 4;
-const STREAM_STALL: Duration = Duration::from_secs(1);
+const STREAM_STALL: Duration = Duration::from_secs(2);
 // While a shared frame is outstanding only progress on the TLS socket
 // refreshes ConnIdle. Inbound pings cannot keep a stuck writer alive.
 struct Clock {
@@ -115,6 +115,9 @@ pub struct Stream {
     input: mpsc::WeakSender<Payload>,
 }
 impl Stream {
+    pub fn is_anytls(&self) -> bool {
+        self.version.is_some()
+    }
     // The slot owns the only strong input sender. After a remote FIN the
     // reader still drains its queue, but no new replies belong to that ID.
     async fn emit(&self, frame: Vec<u8>) -> Result<bool> {
@@ -544,7 +547,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn full_queue_expires_only_the_stalled_stream() {
         for version in [None, Some(2)] {
             let (out, mut events) = mpsc::channel(8);
@@ -568,10 +571,11 @@ mod tests {
                 streams.push(1, vec![n as u8], None).await.unwrap();
             }
             // If progress resumes before the deadline, retain all bytes in order.
-            let (sent, first) = tokio::join!(
-                streams.push(1, vec![STREAM_QUEUE as u8], None),
-                inputs[0].recv()
-            );
+            let (sent, first) =
+                tokio::join!(streams.push(1, vec![STREAM_QUEUE as u8], None), async {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    inputs[0].recv().await
+                });
             sent.unwrap();
             assert_eq!(first.unwrap().unwrap()[0], 0);
             assert!(events.is_empty());

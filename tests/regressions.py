@@ -10,11 +10,17 @@ from loopback import ANY, IP, TROJAN, Env, domain, exact, frame, packed, readfra
 
 
 def any_fin(env, binary):
-    # Use the deployed half-close policy. Verify receipt at the destination,
-    # not a response after the client has closed its AnyTLS stream.
-    env.config.write_text(env.config.read_text().replace("UplinkOnly: 1", "UplinkOnly: 0")
-                          .replace("DownlinkOnly: 1", "DownlinkOnly: 0"))
-    with socket.create_server((IP, 0)) as listener, env.run(binary):
+    config = env.config.read_text()
+    for up, down in ((0, 0), (2, 4)):
+        env.config.write_text(config.replace("UplinkOnly: 1", f"UplinkOnly: {up}")
+                              .replace("DownlinkOnly: 1", f"DownlinkOnly: {down}"))
+        check_any_fin(env, binary)
+    print("PASS  AnyTLS v1/v2 FIN, queued data, target release and ID reuse with 0/0 and 2/4")
+
+
+def check_any_fin(env, binary):
+    with socket.create_server((IP, 0)) as listener, env.run(binary) as proc:
+        fds = Path(f"/proc/{proc.pid}/fd")
         listener.settimeout(3)
         addr = socks(listener.getsockname()[1])
         for version in (1, 2):
@@ -27,6 +33,7 @@ def any_fin(env, binary):
                 if version == 2:
                     assert readframe(s) == (7, 2, b"")
                 assert readframe(s) == (2, 2, b"alive")
+                baseline = len(list(fds.iterdir())) if fds.is_dir() else None
                 # Reuse the closed ID. No late FIN or SYNACK may reach the new stream.
                 for tail in (b"final-data", b"x" * 65535):
                     s.sendall(frame(1, 1) + frame(2, 1, addr + b"hello"))
@@ -39,6 +46,11 @@ def any_fin(env, binary):
                         assert exact(upstream, len(tail)) == tail
                         assert upstream.recv(1) == b""
                         assert readframe(s) == (2, 2, b"next")
+                        # Keep the target write half open. EOF alone does not
+                        # prove the relay has released its end of the socket.
+                        if baseline is not None:
+                            wait(lambda: len(list(fds.iterdir())) <= baseline,
+                                 "target socket retained after AnyTLS FIN", seconds=1)
                 s.sendall(frame(1, 3) + frame(2, 3, addr + b"immediate") + frame(3, 3))
                 with listener.accept()[0] as upstream:
                     upstream.settimeout(3)
@@ -46,7 +58,6 @@ def any_fin(env, binary):
                     assert upstream.recv(1) == b""
                 s.sendall(frame(2, 2, b"last"))
                 assert readframe(s) == (2, 2, b"last")
-    print("PASS  AnyTLS v1/v2 FIN, queued data, ID reuse and sibling stream")
 
 
 def report_reload(env, binary):

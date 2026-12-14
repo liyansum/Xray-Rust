@@ -244,7 +244,12 @@ pub async fn tcp(
     })
     .await??;
     writer.ready().await?;
-    let limits = ctx.service.limits;
+    let mut limits = ctx.service.limits;
+    if matches!(writer, Sink::Stream(s) if s.is_anytls()) {
+        // AnyTLS upload EOF follows FIN and the last queued PSH. At that point
+        // the peer has closed both directions, so there is no reply to await.
+        limits.downlink_only = 0;
+    }
     let meter = &ctx.user.meter;
     let activity = Activity::default();
     let mut plain;
@@ -310,10 +315,14 @@ pub async fn tcp(
             if n == 0 {
                 break;
             }
-            if writer.send(&buffer[..n]).await? {
-                meter.down.fetch_add(n as u64, Relaxed);
-                activity.mark();
+            if !writer.send(&buffer[..n]).await? {
+                // FIN is not a target EOF. Stop reading without triggering
+                // UplinkOnly=0. run_pair drops this future on upload EOF or ConnIdle.
+                drop(buffer);
+                return std::future::pending().await;
             }
+            meter.down.fetch_add(n as u64, Relaxed);
+            activity.mark();
             if n == buffer.len() && n < max {
                 buffer.resize((n * 4).min(max), 0)
             }
